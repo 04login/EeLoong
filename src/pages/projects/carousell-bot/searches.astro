@@ -2,15 +2,30 @@
 import "../../../styles/global.css";
 import { env } from "cloudflare:workers";
 import { authCookieHeader, readCookie, writeAuthorized } from "../../../lib/write-gate.ts";
+import {
+  DEFAULT_FORM,
+  modeLabel,
+  readSearchForm,
+  rowToForm,
+  validateSearchForm,
+  type SearchFormValues,
+} from "../../../lib/carousell/search-form.ts";
 
 export const prerender = false;
+
+const PAGE = "/projects/carousell-bot/searches";
 
 let db = env?.DB || (Astro.locals as any)?.runtime?.env?.DB;
 const secret = env.CAROUSELL_WRITE_TOKEN;
 let canWrite = writeAuthorized(secret, readCookie(Astro.request.headers.get("cookie"), "carousell_write"));
 
-let successMessage = "";
+const editParam = Astro.url.searchParams.get("edit");
+const editId = editParam && /^\d+$/.test(editParam) ? Number(editParam) : null;
+
+let successMessage = Astro.url.searchParams.get("updated") === "1" ? "Search updated successfully." : "";
 let errorMessage = "";
+// Values the user submitted, kept so a validation error doesn't wipe the form.
+let submitted: SearchFormValues | null = null;
 
 if (Astro.request.method === "POST") {
   let data: FormData;
@@ -30,7 +45,7 @@ if (Astro.request.method === "POST") {
       return new Response(null, {
         status: 303,
         headers: {
-          Location: "/projects/carousell-bot/searches",
+          Location: PAGE,
           "Set-Cookie": authCookieHeader("carousell_write", secret!, secure, "/projects/carousell-bot"),
         },
       });
@@ -39,22 +54,31 @@ if (Astro.request.method === "POST") {
     return new Response("Writes are disabled.", { status: 403 });
   } else {
     try {
-      if (action === "create") {
-        const name = data.get("name")?.toString();
-        const query = data.get("query")?.toString();
-        const min_price = data.get("min_price") ? Number(data.get("min_price")) : 1;
-        const max_price = data.get("max_price") ? Number(data.get("max_price")) : null;
-        const exclude_bumped = data.get("exclude_bumped") === "on";
+      if (action === "create" || action === "update") {
+        submitted = readSearchForm(data);
+        const f = validateSearchForm(submitted);
 
-        if (!name || !query) {
-          throw new Error("Name and Query are required.");
+        if (action === "create") {
+          await db.prepare(
+            `INSERT INTO monitored_searches (name, query, min_price, max_price, exclude_bumped, use_llm, alert_price) VALUES (?, ?, ?, ?, ?, ?, ?)`
+          ).bind(f.name, f.query, f.min_price, f.max_price, f.exclude_bumped, f.use_llm, f.alert_price).run();
+          submitted = null;
+          successMessage = "Search added successfully.";
+        } else {
+          const search_id = data.get("search_id")?.toString() ?? "";
+          if (!/^\d+$/.test(search_id)) throw new Error("Missing search to update.");
+          // In LLM mode alert_price is bound as NULL, so COALESCE keeps the stored
+          // value (switching back to LLM leaves it as it was). In raw mode it's
+          // always a positive number, so it overwrites.
+          const res = await db.prepare(
+            `UPDATE monitored_searches
+                SET name = ?, query = ?, min_price = ?, max_price = ?, exclude_bumped = ?,
+                    use_llm = ?, alert_price = COALESCE(?, alert_price)
+              WHERE search_id = ?`
+          ).bind(f.name, f.query, f.min_price, f.max_price, f.exclude_bumped, f.use_llm, f.alert_price, Number(search_id)).run();
+          if (res?.meta && res.meta.changes === 0) throw new Error("That search no longer exists.");
+          return new Response(null, { status: 303, headers: { Location: `${PAGE}?updated=1` } });
         }
-
-        await db.prepare(
-          `INSERT INTO monitored_searches (name, query, min_price, max_price, exclude_bumped) VALUES (?, ?, ?, ?, ?)`
-        ).bind(name, query, min_price, max_price, exclude_bumped ? 1 : 0).run();
-
-        successMessage = "Search added successfully.";
       } else if (action === "toggle") {
         const search_id = data.get("search_id");
         if (search_id) {
@@ -83,7 +107,7 @@ let searches: any[] = [];
 if (canWrite && db) {
   try {
     const result = await db.prepare(
-      `SELECT search_id, name, query, min_price, max_price, is_active, exclude_bumped FROM monitored_searches ORDER BY created_at DESC`
+      `SELECT search_id, name, query, min_price, max_price, is_active, exclude_bumped, use_llm, alert_price FROM monitored_searches ORDER BY created_at DESC`
     ).all();
     if (result && result.results) {
       searches = result.results;
@@ -96,10 +120,18 @@ if (canWrite && db) {
 
 if (!db && import.meta.env.DEV) {
   searches = [
-    { search_id: 1, name: "RTX 3080", query: "rtx 3080", min_price: 300, max_price: 600, is_active: 1, exclude_bumped: 1 },
-    { search_id: 2, name: "Ryzen 5 5600", query: "ryzen 5600", min_price: 50, max_price: 150, is_active: 0, exclude_bumped: 0 },
+    { search_id: 1, name: "RTX 3080", query: "rtx 3080", min_price: 300, max_price: 600, is_active: 1, exclude_bumped: 1, use_llm: 1, alert_price: null },
+    { search_id: 2, name: "Ryzen 5 5600", query: "ryzen 5600", min_price: 50, max_price: 150, is_active: 0, exclude_bumped: 0, use_llm: 0, alert_price: 80 },
   ];
 }
+
+const editing = editId !== null ? searches.find((s) => Number(s.search_id) === editId) ?? null : null;
+if (editId !== null && !editing && canWrite && searches.length > 0) {
+  errorMessage = errorMessage || "That search was not found.";
+}
+const form: SearchFormValues = submitted ?? (editing ? rowToForm(editing) : DEFAULT_FORM);
+
+const inputClass = "w-full bg-[color:var(--ink-900)] border border-[color:var(--ink-700)] rounded-md px-3 py-2 text-[color:var(--paper)] focus:outline-none focus:border-[color:var(--accent)]";
 ---
 
 <html lang="en">
@@ -117,34 +149,34 @@ if (!db && import.meta.env.DEV) {
 			<div class="mb-8 flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[color:var(--ink-600)] pb-4">
 				<div>
 					<div class="flex items-center gap-2 mb-2">
-                        <a href="/projects/carousell-bot" class="text-[color:var(--accent)] hover:text-[color:var(--paper)] flex items-center">
-                            <iconify-icon icon="mdi:arrow-left" class="mr-1"></iconify-icon>
-                            Back to Deals
-                        </a>
-                    </div>
+						<a href="/projects/carousell-bot" class="text-[color:var(--accent)] hover:text-[color:var(--paper)] flex items-center">
+							<iconify-icon icon="mdi:arrow-left" class="mr-1"></iconify-icon>
+							Back to Deals
+						</a>
+					</div>
 					<h1 class="text-3xl font-bold text-[color:var(--paper)]">Manage Searches</h1>
 					<p class="text-[color:var(--paper-dim)]">Configure scraper parameters. Not linked from the public dashboard.</p>
 				</div>
 			</div>
 
-            {successMessage && (
-                <div class="mb-6 p-4 rounded-lg bg-[color:var(--success)]/10 border border-[color:var(--success)]/40 text-[color:var(--success)]">
-                    <p class="flex items-center gap-2 font-semibold">
-                        <iconify-icon icon="mdi:check-circle"></iconify-icon>
-                        {successMessage}
-                    </p>
-                </div>
-            )}
+			{successMessage && (
+				<div class="mb-6 p-4 rounded-lg bg-[color:var(--success)]/10 border border-[color:var(--success)]/40 text-[color:var(--success)]">
+					<p class="flex items-center gap-2 font-semibold">
+						<iconify-icon icon="mdi:check-circle"></iconify-icon>
+						{successMessage}
+					</p>
+				</div>
+			)}
 
-            {errorMessage && (
-                <div class="mb-6 p-4 rounded-lg bg-[color:var(--accent)]/10 border border-[color:var(--accent)]/40 text-[color:var(--accent)]">
-                    <p class="flex items-center gap-2 font-semibold">
-                        <iconify-icon icon="mdi:alert-circle"></iconify-icon>
-                        {errorMessage}
-                    </p>
-                </div>
-            )}
-			
+			{errorMessage && (
+				<div class="mb-6 p-4 rounded-lg bg-[color:var(--accent)]/10 border border-[color:var(--accent)]/40 text-[color:var(--accent)]">
+					<p class="flex items-center gap-2 font-semibold">
+						<iconify-icon icon="mdi:alert-circle"></iconify-icon>
+						{errorMessage}
+					</p>
+				</div>
+			)}
+
 			{!canWrite ? (
 				<form method="POST" class="max-w-md bg-[color:var(--ink-850)] border border-[color:var(--ink-600)] rounded-xl p-6">
 					<h2 class="text-lg font-bold text-[color:var(--paper)] mb-2">Admin locked</h2>
@@ -152,135 +184,207 @@ if (!db && import.meta.env.DEV) {
 					{errorMessage && <p class="text-sm text-[color:var(--accent-light)] mb-3">{errorMessage}</p>}
 					<input type="hidden" name="action" value="unlock" />
 					<label class="block text-xs font-semibold uppercase tracking-wider text-[color:var(--paper-dim)] mb-1" for="writeToken">Admin token</label>
-					<input type="password" id="writeToken" name="writeToken" required autocomplete="current-password" class="w-full bg-[color:var(--ink-900)] border border-[color:var(--ink-700)] rounded-md px-3 py-2 text-[color:var(--paper)] focus:outline-none focus:border-[color:var(--accent)]" />
+					<input type="password" id="writeToken" name="writeToken" required autocomplete="current-password" class={inputClass} />
 					<button type="submit" class="mt-4 px-4 py-2 bg-[color:var(--accent)] hover:bg-[color:var(--accent-light)] text-white font-semibold rounded-md text-sm">Unlock</button>
 				</form>
 			) : (
 			<div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
-			    <div class="lg:col-span-1">
-                    <div class="bg-[color:var(--ink-850)] border border-[color:var(--ink-600)] rounded-xl p-5 sticky top-8">
-                        <h2 class="text-xl font-bold mb-4 flex items-center gap-2 text-[color:var(--paper)]">
-                            <iconify-icon icon="mdi:plus-circle-outline"></iconify-icon>
-                            Add New Search
-                        </h2>
-                        
-                        <form method="POST" class="space-y-4">
-                            <input type="hidden" name="action" value="create" />
-                            
-                            <div>
-                                <label for="name" class="block text-[color:var(--paper-dim)] text-sm mb-1">Friendly Name</label>
-                                <input type="text" id="name" name="name" required class="w-full bg-[color:var(--ink-900)] border border-[color:var(--ink-700)] rounded-md px-3 py-2 text-[color:var(--paper)] focus:outline-none focus:border-[color:var(--accent)]" placeholder="e.g., Cheap 3080s">
-                            </div>
-                            
-                            <div>
-                                <label for="query" class="block text-[color:var(--paper-dim)] text-sm mb-1">Search Query</label>
-                                <input type="text" id="query" name="query" required class="w-full bg-[color:var(--ink-900)] border border-[color:var(--ink-700)] rounded-md px-3 py-2 text-[color:var(--paper)] focus:outline-none focus:border-[color:var(--accent)]" placeholder="e.g., rtx 3080">
-                            </div>
-                            
-                            <div class="grid grid-cols-2 gap-4">
-                                <div>
-                                    <label for="min_price" class="block text-[color:var(--paper-dim)] text-sm mb-1">Min Price (S$)</label>
-                                    <input type="number" id="min_price" name="min_price" step="0.01" min="0" value="1.00" class="w-full bg-[color:var(--ink-900)] border border-[color:var(--ink-700)] rounded-md px-3 py-2 text-[color:var(--paper)] focus:outline-none focus:border-[color:var(--accent)]">
-                                </div>
-                                <div>
-                                    <label for="max_price" class="block text-[color:var(--paper-dim)] text-sm mb-1">Max Price (S$)</label>
-                                    <input type="number" id="max_price" name="max_price" step="0.01" min="0" class="w-full bg-[color:var(--ink-900)] border border-[color:var(--ink-700)] rounded-md px-3 py-2 text-[color:var(--paper)] focus:outline-none focus:border-[color:var(--accent)]" placeholder="Optional">
-                                </div>
-                            </div>
-                            
-                            <div class="flex items-center gap-2 mt-4 pt-4 border-t border-[color:var(--ink-700)]">
-                                <input type="checkbox" id="exclude_bumped" name="exclude_bumped" checked class="accent-[color:var(--accent)] h-4 w-4 rounded bg-[color:var(--ink-900)] border-[color:var(--ink-700)]">
-                                <label for="exclude_bumped" class="text-[color:var(--paper-dim)] text-sm cursor-pointer select-none">
-                                    Exclude Bumped Listings
-                                </label>
-                            </div>
-                            
-                            <button type="submit" class="w-full mt-4 bg-[color:var(--accent)] hover:bg-[color:var(--accent-light)] text-white font-bold py-2 px-4 rounded-md transition duration-200 flex justify-center items-center gap-2">
-                                <iconify-icon icon="mdi:content-save"></iconify-icon>
-                                Save Search
-                            </button>
-                        </form>
-                    </div>
-                </div>
-                
-                <div class="lg:col-span-2">
-                    <div class="bg-[color:var(--ink-850)] border border-[color:var(--ink-600)] rounded-xl overflow-hidden">
-                        <div class="overflow-x-auto">
-                            <table class="w-full text-left border-collapse">
-                                <thead>
-                                    <tr class="bg-[color:var(--ink-900)] border-b border-[color:var(--ink-600)] text-[color:var(--paper-dim)] text-sm">
-                                        <th class="p-4 font-semibold">Search Detail</th>
-                                        <th class="p-4 font-semibold text-center mt-0">Price Range</th>
-                                        <th class="p-4 font-semibold text-center">Status</th>
-                                        <th class="p-4 font-semibold text-right">Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {searches.length === 0 ? (
-                                        <tr>
-                                            <td colspan="4" class="p-8 text-center text-[color:var(--paper-dim)]">No monitored searches found. Create one to get started!</td>
-                                        </tr>
-                                    ) : (
-                                        searches.map((search) => (
-                                            <tr class="border-b border-[color:var(--ink-700)] hover:bg-[color:var(--ink-800)]/50 transition">
-                                                <td class="p-4">
-                                                    <div class="font-bold text-[color:var(--paper)] text-base mb-1">{search.name}</div>
-                                                    <div class="text-xs flex items-center gap-2 text-[color:var(--paper-muted)] mt-1">
-                                                        <span class="bg-[color:var(--ink-900)] border border-[color:var(--ink-600)] px-2 py-0.5 rounded flex items-center font-mono">
-                                                            <iconify-icon icon="mdi:magnify" class="mr-1"></iconify-icon>
-                                                            "{search.query}"
-                                                        </span>
-                                                        {search.exclude_bumped === 1 && (
-                                                            <span class="bg-[color:var(--info)]/10 text-[color:var(--info)] px-2 py-0.5 rounded border border-[color:var(--info)]/30 flex items-center" title="Excluding Bumped Listings">
-                                                                <iconify-icon icon="mdi:filter-outline" class="mr-1"></iconify-icon>
-                                                                No Bumps
-                                                            </span>
-                                                        )}
-                                                    </div>
-                                                </td>
-                                                
-                                                <td class="p-4 text-center mt-0 align-middle">
-                                                    <div class="inline-flex flex-col items-center bg-[color:var(--ink-900)] rounded-md border border-[color:var(--ink-700)] px-3 py-1">
-                                                        <span class="text-xs text-[color:var(--paper-dim)] font-semibold uppercase tracking-wider mb-0.5">Range</span>
-                                                        <span class="text-sm font-mono whitespace-nowrap text-[color:var(--paper)] flex items-center gap-1.5">
-                                                            S${search.min_price !== null && search.min_price !== undefined ? Number(search.min_price).toFixed(2) : "0.00"}
-                                                            <iconify-icon icon="mdi:arrow-right-thin" class="text-[color:var(--paper-muted)]"></iconify-icon>
-                                                            {search.max_price !== null && search.max_price !== undefined ? `S$${Number(search.max_price).toFixed(2)}` : "Max"}
-                                                        </span>
-                                                    </div>
-                                                </td>
-                                                
-                                                <td class="p-4 text-center">
-                                                    <form method="POST" class="inline">
-                                                        <input type="hidden" name="action" value="toggle" />
-                                                        <input type="hidden" name="search_id" value={search.search_id} />
-                                                        <button 
-                                                            type="submit" 
-                                                            class={`px-3 py-1 rounded-full text-xs font-bold border transition ${search.is_active ? 'bg-[color:var(--success)]/10 text-[color:var(--success)] border-[color:var(--success)]/40 hover:bg-[color:var(--success)]/20' : 'bg-gray-800 text-gray-400 border-gray-700 hover:bg-gray-700'}`}
-                                                        >
-                                                            {search.is_active ? 'Active' : 'Paused'}
-                                                        </button>
-                                                    </form>
-                                                </td>
-                                                <td class="p-4 text-right">
-                                                    <form method="POST" class="inline" onsubmit="return confirm('Are you sure you want to delete this search?');">
-                                                        <input type="hidden" name="action" value="delete" />
-                                                        <input type="hidden" name="search_id" value={search.search_id} />
-                                                        <button type="submit" class="p-2 text-red-400 hover:text-red-300 hover:bg-red-900/20 rounded-md transition duration-200" title="Delete Search">
-                                                            <iconify-icon icon="mdi:delete-outline" class="text-xl"></iconify-icon>
-                                                        </button>
-                                                    </form>
-                                                </td>
-                                            </tr>
-                                        ))
-                                    )}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
+				<div class="lg:col-span-1">
+					<div class={`bg-[color:var(--ink-850)] border rounded-xl p-5 sticky top-8 ${editing ? "border-[color:var(--accent)]/60" : "border-[color:var(--ink-600)]"}`}>
+						<div class="flex items-center justify-between gap-2 mb-4">
+							<h2 class="text-xl font-bold flex items-center gap-2 text-[color:var(--paper)]">
+								<iconify-icon icon={editing ? "mdi:pencil-outline" : "mdi:plus-circle-outline"}></iconify-icon>
+								{editing ? "Edit Search" : "Add New Search"}
+							</h2>
+							{editing && (
+								<a href={PAGE} class="text-sm text-[color:var(--paper-dim)] hover:text-[color:var(--paper)] flex items-center gap-1">
+									<iconify-icon icon="mdi:close"></iconify-icon>
+									Cancel
+								</a>
+							)}
+						</div>
+
+						<form method="POST" action={editing ? `${PAGE}?edit=${editing.search_id}` : PAGE} class="space-y-4" data-search-form>
+							<input type="hidden" name="action" value={editing ? "update" : "create"} />
+							{editing && <input type="hidden" name="search_id" value={editing.search_id} />}
+
+							<div>
+								<label for="name" class="block text-[color:var(--paper-dim)] text-sm mb-1">Friendly Name</label>
+								<input type="text" id="name" name="name" required value={form.name} class={inputClass} placeholder="e.g., Cheap 3080s">
+							</div>
+
+							<div>
+								<label for="query" class="block text-[color:var(--paper-dim)] text-sm mb-1">Search Query</label>
+								<input type="text" id="query" name="query" required value={form.query} class={inputClass} placeholder="e.g., rtx 3080">
+							</div>
+
+							<div class="grid grid-cols-2 gap-4">
+								<div>
+									<label for="min_price" class="block text-[color:var(--paper-dim)] text-sm mb-1">Min Price (S$)</label>
+									<input type="number" id="min_price" name="min_price" step="0.01" min="0" value={form.min_price} class={inputClass}>
+								</div>
+								<div>
+									<label for="max_price" class="block text-[color:var(--paper-dim)] text-sm mb-1">Max Price (S$)</label>
+									<input type="number" id="max_price" name="max_price" step="0.01" min="0" value={form.max_price} class={inputClass} placeholder="Optional">
+								</div>
+							</div>
+							<p class="text-xs text-[color:var(--paper-muted)] -mt-2">Range of listings the scraper looks at.</p>
+
+							<div class="flex items-center gap-2 pt-4 border-t border-[color:var(--ink-700)]">
+								<input type="checkbox" id="exclude_bumped" name="exclude_bumped" checked={form.exclude_bumped} class="accent-[color:var(--accent)] h-4 w-4 rounded bg-[color:var(--ink-900)] border-[color:var(--ink-700)]">
+								<label for="exclude_bumped" class="text-[color:var(--paper-dim)] text-sm cursor-pointer select-none">
+									Exclude Bumped Listings
+								</label>
+							</div>
+
+							<fieldset class="pt-4 border-t border-[color:var(--ink-700)] space-y-2">
+								<legend class="sr-only">Alert mode</legend>
+								<div class="flex items-center gap-2">
+									<input type="checkbox" id="use_llm" name="use_llm" checked={form.use_llm} data-llm-toggle class="accent-[color:var(--accent)] h-4 w-4 rounded bg-[color:var(--ink-900)] border-[color:var(--ink-700)]">
+									<label for="use_llm" class="text-[color:var(--paper-dim)] text-sm cursor-pointer select-none">
+										Use LLM analysis
+									</label>
+								</div>
+								<p class="text-xs text-[color:var(--paper-muted)]">
+									Off = raw price check: no LLM, alert on any listing at or below the alert price.
+									Changes apply to new or re-priced listings only; listings already analysed aren't re-checked.
+								</p>
+
+								<div data-alert-field hidden={form.use_llm} class="mt-2 rounded-md border border-[color:var(--warning)]/40 bg-[color:var(--warning)]/5 p-3">
+									<label for="alert_price" class="block text-[color:var(--warning)] text-sm font-semibold mb-1">Alert price (S$)</label>
+									<input type="number" id="alert_price" name="alert_price" step="0.01" min="0.01" value={form.alert_price} required={!form.use_llm} disabled={form.use_llm} class={inputClass} placeholder="e.g., 50.00">
+									<p class="text-xs text-[color:var(--paper-dim)] mt-1">Alert when a listing is priced at or below this.</p>
+								</div>
+							</fieldset>
+
+							<button type="submit" class="w-full mt-4 bg-[color:var(--accent)] hover:bg-[color:var(--accent-light)] text-white font-bold py-2 px-4 rounded-md transition duration-200 flex justify-center items-center gap-2">
+								<iconify-icon icon="mdi:content-save"></iconify-icon>
+								{editing ? "Save Changes" : "Save Search"}
+							</button>
+						</form>
+					</div>
+				</div>
+
+				<div class="lg:col-span-2">
+					<div class="bg-[color:var(--ink-850)] border border-[color:var(--ink-600)] rounded-xl overflow-hidden">
+						<div class="overflow-x-auto">
+							<table class="w-full text-left border-collapse">
+								<thead>
+									<tr class="bg-[color:var(--ink-900)] border-b border-[color:var(--ink-600)] text-[color:var(--paper-dim)] text-sm">
+										<th class="p-4 font-semibold">Search Detail</th>
+										<th class="p-4 font-semibold text-center mt-0">Price Range / Mode</th>
+										<th class="p-4 font-semibold text-center">Status</th>
+										<th class="p-4 font-semibold text-right">Actions</th>
+									</tr>
+								</thead>
+								<tbody>
+									{searches.length === 0 ? (
+										<tr>
+											<td colspan="4" class="p-8 text-center text-[color:var(--paper-dim)]">No monitored searches found. Create one to get started!</td>
+										</tr>
+									) : (
+										searches.map((search) => (
+											<tr class={`border-b border-[color:var(--ink-700)] hover:bg-[color:var(--ink-800)]/50 transition ${editing && editing.search_id === search.search_id ? "bg-[color:var(--accent)]/5" : ""}`}>
+												<td class="p-4">
+													<div class="font-bold text-[color:var(--paper)] text-base mb-1">{search.name}</div>
+													<div class="text-xs flex items-center gap-2 text-[color:var(--paper-muted)] mt-1">
+														<span class="bg-[color:var(--ink-900)] border border-[color:var(--ink-600)] px-2 py-0.5 rounded flex items-center font-mono">
+															<iconify-icon icon="mdi:magnify" class="mr-1"></iconify-icon>
+															"{search.query}"
+														</span>
+														{search.exclude_bumped === 1 && (
+															<span class="bg-[color:var(--info)]/10 text-[color:var(--info)] px-2 py-0.5 rounded border border-[color:var(--info)]/30 flex items-center" title="Excluding Bumped Listings">
+																<iconify-icon icon="mdi:filter-outline" class="mr-1"></iconify-icon>
+																No Bumps
+															</span>
+														)}
+													</div>
+												</td>
+
+												<td class="p-4 text-center mt-0 align-middle">
+													<div class="inline-flex flex-wrap items-center justify-center gap-2">
+														<div class="inline-flex flex-col items-center bg-[color:var(--ink-900)] rounded-md border border-[color:var(--ink-700)] px-3 py-1">
+															<span class="text-xs text-[color:var(--paper-dim)] font-semibold uppercase tracking-wider mb-0.5">Range</span>
+															<span class="text-sm font-mono whitespace-nowrap text-[color:var(--paper)] flex items-center gap-1.5">
+																S${search.min_price !== null && search.min_price !== undefined ? Number(search.min_price).toFixed(2) : "0.00"}
+																<iconify-icon icon="mdi:arrow-right-thin" class="text-[color:var(--paper-muted)]"></iconify-icon>
+																{search.max_price !== null && search.max_price !== undefined ? `S$${Number(search.max_price).toFixed(2)}` : "Max"}
+															</span>
+														</div>
+														{search.use_llm ? (
+															<span class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-[color:var(--info)]/10 text-[color:var(--info)] border border-[color:var(--info)]/30" title="LLM deal scoring">
+																<iconify-icon icon="mdi:robot-outline"></iconify-icon>
+																{modeLabel(search)}
+															</span>
+														) : search.alert_price === null || search.alert_price === undefined ? (
+															<span class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-[color:var(--accent)]/10 text-[color:var(--accent)] border border-[color:var(--accent)]/40" title="Raw price check with no alert price: this search never sends alerts">
+																<iconify-icon icon="mdi:alert-outline"></iconify-icon>
+																{modeLabel(search)}
+															</span>
+														) : (
+															<span class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold font-mono whitespace-nowrap bg-[color:var(--warning)]/10 text-[color:var(--warning)] border border-[color:var(--warning)]/40" title="Raw price check: alert when a listing is priced at or below this">
+																<iconify-icon icon="mdi:bell-ring-outline"></iconify-icon>
+																{modeLabel(search)}
+															</span>
+														)}
+													</div>
+												</td>
+
+												<td class="p-4 text-center">
+													<form method="POST" action={PAGE} class="inline">
+														<input type="hidden" name="action" value="toggle" />
+														<input type="hidden" name="search_id" value={search.search_id} />
+														<button
+															type="submit"
+															class={`px-3 py-1 rounded-full text-xs font-bold border transition ${search.is_active ? 'bg-[color:var(--success)]/10 text-[color:var(--success)] border-[color:var(--success)]/40 hover:bg-[color:var(--success)]/20' : 'bg-gray-800 text-gray-400 border-gray-700 hover:bg-gray-700'}`}
+														>
+															{search.is_active ? 'Active' : 'Paused'}
+														</button>
+													</form>
+												</td>
+												<td class="p-4 text-right whitespace-nowrap">
+													<a href={`${PAGE}?edit=${search.search_id}`} class="inline-block p-2 text-[color:var(--paper-dim)] hover:text-[color:var(--paper)] hover:bg-[color:var(--ink-700)]/50 rounded-md transition duration-200 align-middle" title="Edit Search">
+														<iconify-icon icon="mdi:pencil-outline" class="text-xl"></iconify-icon>
+													</a>
+													<form method="POST" action={PAGE} class="inline" onsubmit="return confirm('Are you sure you want to delete this search?');">
+														<input type="hidden" name="action" value="delete" />
+														<input type="hidden" name="search_id" value={search.search_id} />
+														<button type="submit" class="p-2 text-red-400 hover:text-red-300 hover:bg-red-900/20 rounded-md transition duration-200 align-middle" title="Delete Search">
+															<iconify-icon icon="mdi:delete-outline" class="text-xl"></iconify-icon>
+														</button>
+													</form>
+												</td>
+											</tr>
+										))
+									)}
+								</tbody>
+							</table>
+						</div>
+					</div>
+				</div>
 			</div>
 			)}
 		</main>
+		<script>
+			// Alert price only applies to raw price check: show + require it when the
+			// LLM box is off; disable it when on so the stored value is left alone.
+			for (const form of document.querySelectorAll<HTMLFormElement>("[data-search-form]")) {
+				const toggle = form.querySelector<HTMLInputElement>("[data-llm-toggle]");
+				const field = form.querySelector<HTMLElement>("[data-alert-field]");
+				const input = field?.querySelector<HTMLInputElement>("input");
+				if (!toggle || !field || !input) continue;
+				const sync = () => {
+					const raw = !toggle.checked;
+					field.hidden = !raw;
+					input.disabled = !raw;
+					input.required = raw;
+				};
+				toggle.addEventListener("change", () => {
+					sync();
+					if (!toggle.checked) input.focus();
+				});
+				sync();
+			}
+		</script>
 	</body>
 </html>
