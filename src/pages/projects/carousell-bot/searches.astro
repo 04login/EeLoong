@@ -1,7 +1,6 @@
 ---
 import "../../../styles/global.css";
 import { env } from "cloudflare:workers";
-import { authCookieHeader, readCookie, writeAuthorized } from "../../../lib/write-gate.ts";
 import {
   DEFAULT_FORM,
   modeLabel,
@@ -16,8 +15,6 @@ export const prerender = false;
 const PAGE = "/projects/carousell-bot/searches";
 
 let db = env?.DB || (Astro.locals as any)?.runtime?.env?.DB;
-const secret = env.CAROUSELL_WRITE_TOKEN;
-let canWrite = writeAuthorized(secret, readCookie(Astro.request.headers.get("cookie"), "carousell_write"));
 
 const editParam = Astro.url.searchParams.get("edit");
 const editId = editParam && /^\d+$/.test(editParam) ? Number(editParam) : null;
@@ -36,22 +33,8 @@ if (Astro.request.method === "POST") {
   }
   const action = data.get("action")?.toString() ?? "";
 
-  if (action === "unlock") {
-    const token = data.get("writeToken")?.toString() ?? "";
-    if (!writeAuthorized(secret, token)) {
-      errorMessage = "That token does not match, or admin writes are not configured.";
-    } else {
-      const secure = new URL(Astro.request.url).protocol === "https:";
-      return new Response(null, {
-        status: 303,
-        headers: {
-          Location: PAGE,
-          "Set-Cookie": authCookieHeader("carousell_write", secret!, secure, "/projects/carousell-bot"),
-        },
-      });
-    }
-  } else if (!canWrite || !db) {
-    return new Response("Writes are disabled.", { status: 403 });
+  if (!db) {
+    return new Response("Database unavailable.", { status: 503 });
   } else {
     try {
       if (action === "create" || action === "update") {
@@ -104,7 +87,7 @@ if (Astro.request.method === "POST") {
 }
 
 let searches: any[] = [];
-if (canWrite && db) {
+if (db) {
   try {
     const result = await db.prepare(
       `SELECT search_id, name, query, min_price, max_price, is_active, exclude_bumped, use_llm, alert_price FROM monitored_searches ORDER BY created_at DESC`
@@ -126,7 +109,7 @@ if (!db && import.meta.env.DEV) {
 }
 
 const editing = editId !== null ? searches.find((s) => Number(s.search_id) === editId) ?? null : null;
-if (editId !== null && !editing && canWrite && searches.length > 0) {
+if (editId !== null && !editing && searches.length > 0) {
   errorMessage = errorMessage || "That search was not found.";
 }
 const form: SearchFormValues = submitted ?? (editing ? rowToForm(editing) : DEFAULT_FORM);
@@ -155,7 +138,7 @@ const inputClass = "w-full bg-[color:var(--ink-900)] border border-[color:var(--
 						</a>
 					</div>
 					<h1 class="text-3xl font-bold text-[color:var(--paper)]">Manage Searches</h1>
-					<p class="text-[color:var(--paper-dim)]">Configure scraper parameters. Changes require the admin token.</p>
+					<p class="text-[color:var(--paper-dim)]">Configure scraper parameters.</p>
 				</div>
 			</div>
 
@@ -177,17 +160,6 @@ const inputClass = "w-full bg-[color:var(--ink-900)] border border-[color:var(--
 				</div>
 			)}
 
-			{!canWrite ? (
-				<form method="POST" class="max-w-md bg-[color:var(--ink-850)] border border-[color:var(--ink-600)] rounded-xl p-6">
-					<h2 class="text-lg font-bold text-[color:var(--paper)] mb-2">Admin locked</h2>
-					<p class="text-sm text-[color:var(--paper-muted)] mb-4">Search configuration is not shown on the public site.</p>
-					{errorMessage && <p class="text-sm text-[color:var(--accent-light)] mb-3">{errorMessage}</p>}
-					<input type="hidden" name="action" value="unlock" />
-					<label class="block text-xs font-semibold uppercase tracking-wider text-[color:var(--paper-dim)] mb-1" for="writeToken">Admin token</label>
-					<input type="password" id="writeToken" name="writeToken" required autocomplete="current-password" class={inputClass} />
-					<button type="submit" class="mt-4 px-4 py-2 bg-[color:var(--accent)] hover:bg-[color:var(--accent-light)] text-white font-semibold rounded-md text-sm">Unlock</button>
-				</form>
-			) : (
 			<div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
 				<div class="lg:col-span-1">
 					<div class={`bg-[color:var(--ink-850)] border rounded-xl p-5 sticky top-8 ${editing ? "border-[color:var(--accent)]/60" : "border-[color:var(--ink-600)]"}`}>
@@ -363,7 +335,6 @@ const inputClass = "w-full bg-[color:var(--ink-900)] border border-[color:var(--
 					</div>
 				</div>
 			</div>
-			)}
 		</main>
 		<script>
 			// Alert price only applies to raw price check: show + require it when the

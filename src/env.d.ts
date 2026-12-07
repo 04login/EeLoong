@@ -7,11 +7,10 @@ type Env = {
 	// Stock-research LLM key (Worker secret / .dev.vars). Optional — llm/client.ts
 	// throws "unavailable" when missing; panels degrade gracefully.
 	OPENROUTER_API_KEY?: string;
-	// Write secrets. Unset or empty → that surface rejects writes (fail closed).
+	// Write secret for Valuation Lab. Unset or empty → it rejects writes (fail closed).
 	// Not real auth — see src/lib/write-gate.ts. Set via .dev.vars locally and
 	// `wrangler secret put` in production. Do not commit the values.
 	SOTP_WRITE_TOKEN?: string;
-	CAROUSELL_WRITE_TOKEN?: string;
 };
 
 declare module "cloudflare:workers" {
